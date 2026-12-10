@@ -25,10 +25,14 @@
 - `status === 1` 成功；`status === 0` 业务失败，`msg` 为中文提示。
 - 401/403 表示未登录或会话失效，客户端应清空 token 并跳登录。
 
-### 0.2 边缘代理信封（关键）
+### 0.2 当前业务请求通道
 
-站点前端把**所有** `/api/**` 调用统一改写成一次 `POST /api/edge/request`，由边缘层转发到真实接口。
-客户端只实现这一个信封，就等于实现了全部接口，且**不需要处理 Cookie**（登录态用 Bearer）。
+下文的业务路径是信封里的路径，不是客户端直接请求的 URL。客户端按站点公布的路由选择加密通道；登录态放在加密信封内。每个会话按序发送，传输失败不自动重放业务请求。
+
+2026-12-11 实测：旧 `POST /api/edge/request` 对匿名列表返回 HTTP 503、`status: 0`、`msg: "接口已停用"`。客户端不再探测或回退到旧入口，也不需要设置 `HGHUB_EDGE`。
+
+<details>
+<summary>历史资料：已停用的明文信封（不用于接入）</summary>
 
 ```
 POST https://huangguoai.com/api/edge/request
@@ -58,11 +62,7 @@ POST /api/edge/request
  "content_type":"application/json"}
 ```
 
-### 0.3 直连（可选）
-
-公开 GET 可绕过信封直连，例如 `GET /api/videos/10769/comments?ep=1&page=1&size=4` 实测 200。
-但**带登录态的接口直连会 401**（`/api/account/me`、点赞、收藏、发评论），必须走信封 + Bearer。
-本项目为统一行为，**全部走信封**。
+</details>
 
 ---
 
@@ -276,17 +276,15 @@ GET /api/videos/{id}
 ### 6.2 取指定集播放地址
 
 ```
-GET /api/videos/{id}/play?ep={集号}&page_texts=0
+POST /api/videos/{id}/episodes/{集号}/playback
+body: {}
 ```
 
 ```json
-{ "id": 10769, "ep_num": 3, "duration": 147,
-  "video_url": "https://yd-lphu-hls.hzjvlo.cn/.../index.m3u8?auth_key=...",
-  "video_url_hevc": "", "title": "...", "page_title": "...", ... }
+{ "streams": { "main": "https://cdn.example/index.m3u8", "hevc": "" } }
 ```
 
-- 无需登录；`video_url` 为 **HLS（m3u8）**，`auth_key` 带时效（约 1 小时），**播放前现取**，不要长期缓存。
-- 其余 `page_*` 为 SEO 字段，可忽略。
+- 匿名也可取流。客户端把 `streams.main` 映射为 `video_url`。播放地址带时效，应在播放前获取，不要长期缓存。
 
 ### 6.3 播放实现
 
@@ -327,8 +325,7 @@ IV  : 97b60394abc2fbe1   (ASCII, 16B)
 
 ```
 reqwest + rustls，统一 UA/Referer/Accept，
-所有业务请求 → POST /api/edge/request（信封），自动附加 Bearer；
-超时 20s，失败重试 3 次（站点偶发 TLS 抖动，实测必要）。
+业务请求按 §0.2 发送，不自动重试。媒体 GET 超时 20s，最多尝试 3 次。
 ```
 
 ### 8.2 能力映射
@@ -341,7 +338,7 @@ reqwest + rustls，统一 UA/Referer/Accept，
 | 搜索 | `GET /api/search?q=` |
 | 吃瓜 | `GET /api/posts` |
 | 详情 + 集数 | `GET /api/videos/{id}` |
-| 播放地址 | `GET /api/videos/{id}/play?ep=` |
+| 播放地址 | `POST /api/videos/{id}/episodes/{ep}/playback`，body `{}`，主片源在 `streams.main` |
 | 评论列表 | `GET /api/videos/{id}/comments?ep=&page=&size=` |
 | 发评论 | `POST /api/videos/{id}/comments?ep=` body `{text}`（回复带 `reply_id`） |
 | 评论回复 | `GET /api/videos/{id}/comments/{cid}/replies?page=&size=` |
@@ -384,7 +381,7 @@ reqwest + rustls，统一 UA/Referer/Accept，
 3. 搜索参数是 `q`。
 4. 分类 tab 参数对 JSON 无效。
 5. `auth_key` 会过期：播放前现取 `play`；图片 URL 失效时回落到列表里的新 URL。
-6. 站点偶发 TLS 握手失败（本地 DNS 假 IP / 代理导致），客户端必须重试。
+6. 媒体 GET 遇到临时网络错误会重试。评论、登录等业务操作不自动重试，避免重复提交。
 7. 未登录时 `interaction` 恒为 `{collected:false,liked:false}`，不要当真实状态渲染。
 8. 点赞、收藏、评论的 `ep` 必须放 **query**，放 body 不生效。
 ---

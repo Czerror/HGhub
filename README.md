@@ -47,7 +47,8 @@ Windows / Android 双端 · Fluent 设计 · 沉浸式竖屏播放
 │  └─ pages/                 Home / Search / Category / Profile / Posts
 ├─ src-tauri/                Rust 后端
 │  └─ src/
-│     ├─ net.rs              请求层（边缘信封 + 重试）
+│     ├─ net.rs              业务响应解析、代理设置与媒体 GET 重试
+│     ├─ edge.rs             业务路由与加密会话
 │     ├─ api.rs              业务命令
 │     ├─ media.rs            封面解密 + HLS 代理 + 缓存
 │     └─ session.rs          token 持久化
@@ -77,7 +78,7 @@ pnpm android:build    # 产出 APK
 
 ## 实现要点
 
-1. **统一边缘信封**：站点把 `/api/**` 收敛为 `POST /api/edge/request`（`method/path/body(base64)/content_type` + `Authorization: Bearer`），本项目只对接这一个入口，无需处理 Cookie。
+1. **业务请求**：默认使用站点路由表指定的加密通道，无需配置环境变量。已停用的明文入口不会收到请求；同一会话内的并发操作按序发送。
 2. **封面解密**：封面为 AES-128-CBC 密文，Rust 侧解密后经自定义协议输出，前端 `<img>` 直接使用。
 3. **HLS 代理**：m3u8 与分片经自定义协议转发并改写 `#EXT-X-KEY` / 分片地址，绕开 WebView 的 CORS 与防盗链。
 4. **自定义协议**：Windows 为 `http://hg.localhost/*`，Android 为 `https://hg.localhost/*`（由 Rust 侧按平台生成，避免 WebView 无法解析）。

@@ -254,16 +254,18 @@ pub async fn handle(path: &str, query: &str, scheme: &str) -> Response<Vec<u8>> 
 mod tests {
     use super::*;
 
+    async fn playback_url() -> String {
+        let play = crate::net::edge("POST", "/api/videos/117/episodes/3/playback", Some(serde_json::json!({})), None).await
+            .expect("play api");
+        play.pointer("/streams/main").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).expect("main stream").to_owned()
+    }
+
     #[tokio::test]
     async fn live_play_chain() {
-        use crate::net::edge;
-        let play = edge("GET", "/api/videos/117/play?ep=3&page_texts=0", None, None).await
-            .expect("play api");
-        let url = play["video_url"].as_str().expect("video_url").to_string();
-        println!("play url: {}", &url[..url.len().min(90)]);
+        let url = playback_url().await;
         let (_, bytes) = fetch_bytes(&url).await.expect("fetch playlist");
         let text = String::from_utf8_lossy(&bytes);
-        println!("raw playlist len={} head={}", text.len(), &text[..text.len().min(160)]);
+        assert!(text.starts_with("#EXTM3U"));
         let q = format!("u={}", enc(&url));
         let resp = handle("/hls", &q, "http").await;
         let body = String::from_utf8_lossy(resp.body()).to_string();
@@ -273,7 +275,6 @@ mod tests {
         let seg_line = body.lines()
             .find(|l| !l.starts_with('#') && l.contains("/seg?u="))
             .expect("seg line").to_string();
-        println!("seg line: {}", &seg_line[..seg_line.len().min(120)]);
         let seg_q = seg_line.split("?u=").nth(1).unwrap();
         let seg = handle("/seg", &format!("u={seg_q}"), "http").await;
         println!("segment status={} len={}", seg.status(), seg.body().len());
@@ -283,23 +284,23 @@ mod tests {
 
     #[tokio::test]
     async fn playlist_rewrite_works() {
-        let m3u8 = "https://yd-lphu-hls.hzjvlo.cn/videos5/247f3c9862e8e1537ade0b20c45ac962/247f3c9862e8e1537ade0b20c45ac962.m3u8?auth_key=1793700503-0-0-b9575bb11258cf40cd5499c052fc5820&v=3&time=0&via=hgdj&via_bm=dx";
-        let q = format!("u={}", enc(m3u8));
+        let q = format!("u={}", enc(&playback_url().await));
         let resp = handle("/hls", &q, "http").await;
         let body = String::from_utf8_lossy(resp.body()).to_string();
         println!("status={} len={}", resp.status(), body.len());
-        println!("--- head ---\n{}", &body[..body.len().min(600)]);
-        assert!(body.contains("#EXTM3U"), "not a playlist: {body}");
+        assert!(body.contains("#EXTM3U"), "not a playlist");
         assert!(body.contains("hg.localhost/seg?u="), "segments not rewritten");
     }
 
     #[tokio::test]
     async fn cover_decrypt_works() {
-        let url = "https://pic.drleao.cn/upload_01/upload/20261029/2026102918545028336.jpg?auth_key=1793707703-0-0-1cbd9389b0b69141dd741f16bb71397a";
+        let page = crate::net::edge("GET", "/api/videos?page=1&size=1", None, None).await.expect("feed");
+        let url = page.pointer("/items/0/cover").and_then(|v| v.as_str()).expect("cover URL");
         match load_image(url).await {
             Ok((kind, bytes)) => {
                 println!("kind={kind} len={}", bytes.len());
                 assert!(kind.starts_with("image/"));
+                assert!(image_kind(&bytes).is_some(), "unrecognized image content");
             }
             Err(e) => panic!("image failed: {e}"),
         }

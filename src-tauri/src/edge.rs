@@ -1,9 +1,6 @@
 //! 新版边缘加密通道 dx150-edge-v1。
 //!
-//! 站点 2026-11-12 起在页面里启用了加密接口：先 ECDH 握手拿会话密钥，
-//! 再用 AES-256-GCM 收发信封。旧明文 /api/edge/request 目前仍可用，
-//! 所以这里只做兜底：明文桥一旦消失（404/405/410）自动切过来，
-//! 也可用环境变量 HGHUB_EDGE=encrypted 强制走这里。
+//! 按站点路由选择通道，先 ECDH 握手，再用 AES-256-GCM 收发信封。
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -22,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTOCOL: &str = "dx150-edge-v1";
 const MAX_SEQ: u32 = 16384;
+const SCOPES: [&str; 4] = ["user", "playback", "dynamic", "public"];
 
-#[derive(Clone)]
 struct Session {
     info: String,
     kid: String,
@@ -35,7 +32,9 @@ struct Session {
     res: Aes256Gcm,
 }
 
-static SESSIONS: Lazy<Mutex<HashMap<&'static str, Session>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+static SESSIONS: Lazy<HashMap<&str, tokio::sync::Mutex<Option<Session>>>> = Lazy::new(|| {
+    SCOPES.into_iter().map(|scope| (scope, tokio::sync::Mutex::new(None))).collect()
+});
 static ROUTES: Lazy<Mutex<Option<Value>>> = Lazy::new(|| Mutex::new(None));
 
 fn now() -> i64 {
@@ -59,18 +58,6 @@ fn unb64_url(s: &str) -> Result<Vec<u8>, String> {
     B64U.decode(s.trim_end_matches('=')).map_err(|_| "加密响应编码无效".to_string())
 }
 
-/// HGHUB_EDGE=encrypted 时强制走加密通道（用于验证）。
-pub fn forced() -> bool {
-    std::env::var("HGHUB_EDGE").map(|v| v.eq_ignore_ascii_case("encrypted")).unwrap_or(false)
-}
-
-/// 明文桥被摘掉的特征（业务错误不在此列，不走兜底）。
-pub fn bridge_gone(err: &str) -> bool {
-    let status_hint = err.starts_with("HTTP 404") || err.starts_with("HTTP 405") || err.starts_with("HTTP 410");
-    // 站点业务错误也会借 410 返回，带信封（含 "status"）的说明桥还在，不兜底
-    status_hint && !err.contains("\"status\"")
-}
-
 async fn post_json(path: &str, body: &Value) -> Result<Value, String> {
     let url = format!("{}{path}", crate::net::BASE);
     let resp = crate::net::client()
@@ -84,10 +71,40 @@ async fn post_json(path: &str, body: &Value) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(format!("HTTP {status}: {}", &text[..text.len().min(160)]));
+    parse_response(i64::from(status.as_u16()), &text)
+}
+
+fn parse_response(status: i64, text: &str) -> Result<Value, String> {
+    if matches!(status, 401 | 403) {
+        return Err("401".into());
     }
-    serde_json::from_str(&text).map_err(|e| format!("{e}: {}", &text[..text.len().min(160)]))
+    if !(200..300).contains(&status) {
+        if let Ok(v) = serde_json::from_str::<Value>(text) {
+            if let Some(msg) = v["msg"].as_str().or(v["error"].as_str()).filter(|s| !s.is_empty()) {
+                return Err(format!("HTTP {status}: {}", msg.chars().take(160).collect::<String>()));
+            }
+        }
+        return Err(format!("HTTP {status}"));
+    }
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_auth_errors_and_handles_multibyte_messages() {
+        for status in [401, 403] {
+            assert_eq!(parse_response(status, ""), Err("401".into()));
+        }
+        let msg = "服务维护中".repeat(15);
+        let body = json!({"msg": msg}).to_string();
+        assert_eq!(parse_response(503, &body), Err(format!("HTTP 503: {msg}")));
+    }
 }
 
 async fn open(scope: &'static str) -> Result<Session, String> {
@@ -132,17 +149,6 @@ async fn open(scope: &'static str) -> Result<Session, String> {
     })
 }
 
-async fn session(scope: &'static str) -> Result<Session, String> {
-    if let Some(s) = SESSIONS.lock().unwrap().get(scope).cloned() {
-        if s.expires > now() + 5 && s.seq < MAX_SEQ {
-            return Ok(s);
-        }
-    }
-    let s = open(scope).await?;
-    SESSIONS.lock().unwrap().insert(scope, s.clone());
-    Ok(s)
-}
-
 fn nonce(seq: u32) -> [u8; 12] {
     let mut iv = [0u8; 12];
     iv[8..].copy_from_slice(&seq.to_be_bytes());
@@ -152,12 +158,11 @@ fn nonce(seq: u32) -> [u8; 12] {
 /// 走加密通道调用一次接口，返回接口原始信封（{data,status,msg}）。
 pub async fn call(method: &str, path: &str, body: Option<&Value>, token: Option<&str>) -> Result<Value, String> {
     let scope = scope_for(method, path).await;
-    let s = match session(scope).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[edge] handshake failed: {e}");
-            return Err(e);
-        }
+    // 同一会话按序发送；响应未验证或任务被取消时丢弃会话，避免重复使用 nonce。
+    let mut slot = SESSIONS[scope].lock().await;
+    let mut s = match slot.take() {
+        Some(s) if s.expires > now() + 5 && s.seq < MAX_SEQ => s,
+        _ => open(scope).await?,
     };
     let seq = s.seq + 1;
     let ts = now() + s.offset;
@@ -199,9 +204,6 @@ pub async fn call(method: &str, path: &str, body: Option<&Value>, token: Option<
 
     if outer.get("type").and_then(|v| v.as_str()) != Some("result") {
         let code = outer.get("error").and_then(|v| v.as_str()).unwrap_or("加密接口请求失败");
-        if code == "session_expired" {
-            SESSIONS.lock().unwrap().remove(scope);
-        }
         return Err(code.to_string());
     }
     if outer.get("seq").and_then(|v| v.as_u64()) != Some(seq as u64) {
@@ -215,23 +217,13 @@ pub async fn call(method: &str, path: &str, body: Option<&Value>, token: Option<
         .map_err(|_| "解密响应失败".to_string())?;
     let inner: Value = serde_json::from_slice(&plain).map_err(|_| "加密接口响应格式无效".to_string())?;
 
-    if let Some(st) = SESSIONS.lock().unwrap().get_mut(scope) {
-        st.seq = seq;
-    }
+    s.seq = seq;
+    *slot = Some(s);
 
     let status = inner.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
-    let text = inner
-        .get("body")
-        .and_then(|v| v.as_str())
-        .map(|b| String::from_utf8_lossy(&unb64_std(b).unwrap_or_default()).to_string())
-        .unwrap_or_default();
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}: {}", &text[..text.len().min(160)]));
-    }
-    if text.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(&text).map_err(|e| format!("{e}: {}", &text[..text.len().min(160)]))
+    let bytes = unb64_std(inner["body"].as_str().unwrap_or(""))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "加密响应正文不是 UTF-8".to_string())?;
+    parse_response(status, text)
 }
 
 /// 从站点首页的 __cloudfrontCompat 里取加密路由表（取一次缓存）。
@@ -285,19 +277,14 @@ async fn scope_for(method: &str, path: &str) -> &'static str {
     let no_query = path.split('?').next().unwrap_or(path);
     let segs: Vec<&str> = no_query.split('/').collect();
     if let Some(table) = routes().await {
-        for scope in ["user", "playback", "dynamic", "public"] {
+        for scope in SCOPES {
             if let Some(list) = table.get(scope).and_then(|v| v.as_array()) {
                 for entry in list.iter().filter_map(|v| v.as_str()) {
                     if matches(entry, m, &segs) {
                         if scope == "public" && path.contains("sort=random") {
                             return "dynamic";
                         }
-                        return match scope {
-                            "user" => "user",
-                            "playback" => "playback",
-                            "dynamic" => "dynamic",
-                            _ => "public",
-                        };
+                        return scope;
                     }
                 }
             }
